@@ -59,6 +59,8 @@ import {
   WorkingDirectoryChanged,
   wrapCommandWithSandboxLinux,
   initializeLinuxNetworkBridge,
+  createLinuxLocalPortBridges,
+  type LinuxLocalPortBridgeHandle,
   type LinuxNetworkBridgeContext,
   checkLinuxDependencies,
   type SandboxDependencyCheck,
@@ -609,6 +611,25 @@ const MIN_NETWORK_LISTS_COMMAND_ID_LENGTH = 22
  * oldest entry would silently take a list away from a running command.
  */
 const commandNetworkListsByKey = new Map<string, { allowedDomains: string[] }>()
+const commandLocalPortBridgesByKey = new Map<
+  string,
+  LinuxLocalPortBridgeHandle
+>()
+
+function closeCommandLocalPortBridges(key: string): void {
+  const handle = commandLocalPortBridgesByKey.get(key)
+  if (handle) {
+    commandLocalPortBridgesByKey.delete(key)
+    handle.close()
+  }
+}
+
+function closeAllCommandLocalPortBridges(): void {
+  for (const handle of commandLocalPortBridgesByKey.values()) {
+    handle.close()
+  }
+  commandLocalPortBridgesByKey.clear()
+}
 
 function registerCommandNetworkLists(
   commandId: string,
@@ -664,9 +685,9 @@ function registerCommandNetworkLists(
 
 function unregisterCommandNetworkLists(commandId: string): void {
   if (typeof commandId !== 'string') return
-  commandNetworkListsByKey.delete(
-    decodeSandboxedCommand(encodeSandboxedCommand(commandId)),
-  )
+  const key = decodeSandboxedCommand(encodeSandboxedCommand(commandId))
+  commandNetworkListsByKey.delete(key)
+  closeCommandLocalPortBridges(key)
 }
 
 /**
@@ -2524,6 +2545,24 @@ function getAllowLocalBinding(): boolean | undefined {
   return config?.network?.allowLocalBinding
 }
 
+function normalizeAllowedLocalPorts(
+  ports: readonly number[] | undefined,
+): number[] {
+  if (!ports?.length) return []
+  return [...new Set(ports)]
+    .filter(p => Number.isInteger(p) && p >= 2 && p <= 65535)
+    .sort((a, b) => a - b)
+}
+
+function getAllowedLocalPorts(
+  customConfig?: Partial<SandboxRuntimeConfig>,
+): number[] {
+  return normalizeAllowedLocalPorts(
+    customConfig?.network?.allowedLocalPorts ??
+      config?.network?.allowedLocalPorts,
+  )
+}
+
 function getAllowMachLookup(): string[] | undefined {
   return config?.network?.allowMachLookup
 }
@@ -2981,6 +3020,7 @@ async function wrapWithSandboxOnce(
     customConfig?.allowNestedUserNamespaces ?? config?.allowNestedUserNamespaces
 
   const gitSafeDirectories = getGitSafeDirectories(customConfig)
+  const allowedLocalPorts = getAllowedLocalPorts(customConfig)
 
   switch (platform) {
     case 'macos':
@@ -3004,6 +3044,8 @@ async function wrapWithSandboxOnce(
         allowUnixSockets: getAllowUnixSockets(),
         allowAllUnixSockets: getAllowAllUnixSockets(),
         allowLocalBinding: getAllowLocalBinding(),
+        allowedLocalPorts:
+          allowedLocalPorts.length > 0 ? allowedLocalPorts : undefined,
         allowMachLookup: getAllowMachLookup(),
         ignoreViolations: getIgnoreViolations(),
         allowPty,
@@ -3014,7 +3056,17 @@ async function wrapWithSandboxOnce(
         binShell,
       })
 
-    case 'linux':
+    case 'linux': {
+      let localPortBridgeHandle: LinuxLocalPortBridgeHandle | undefined
+      const bridgeKey = commandId
+        ? decodeSandboxedCommand(encodeSandboxedCommand(commandId))
+        : '__default__'
+      if (needsNetworkRestriction && allowedLocalPorts.length > 0) {
+        closeCommandLocalPortBridges(bridgeKey)
+        localPortBridgeHandle =
+          await createLinuxLocalPortBridges(allowedLocalPorts)
+        commandLocalPortBridgesByKey.set(bridgeKey, localPortBridgeHandle)
+      }
       return wrapCommandWithSandboxLinux({
         command,
         commandId,
@@ -3026,6 +3078,7 @@ async function wrapWithSandboxOnce(
         socksSocketPath: needsNetworkProxy
           ? getLinuxSocksSocketPath()
           : undefined,
+        localPortBridges: localPortBridgeHandle?.bridges,
         httpProxyPort: needsNetworkProxy
           ? managerContext?.httpProxyPort
           : undefined,
@@ -3055,10 +3108,12 @@ async function wrapWithSandboxOnce(
         observeSocketPath: linuxMonitor?.observeSocketPath,
         abortSignal,
       }).catch((err: unknown) => {
+        if (localPortBridgeHandle) closeCommandLocalPortBridges(bridgeKey)
         // It awaits once more, for its scan: see the invariant above.
         if (err instanceof WorkingDirectoryChanged) return startOver()
         throw err
       })
+    }
 
     case 'windows':
       // Windows wraps to an argv array, not a shell string. Forcing
@@ -3240,6 +3295,7 @@ async function wrapWithSandboxArgv(
       // `srt-win exec` launches nothing unless this is the loopback mode
       // the install recorded: a difference is refused, never ignored.
       allowLoopback: wantsLoopback,
+      allowedLocalPorts: getAllowedLocalPorts(customConfig),
       // mode:'deny' env vars are structurally absent (fresh
       // srt-sandbox profile env). mode:'mask' sentinels are
       // passed via the --env overlay so the sandboxed child sees
@@ -3808,6 +3864,7 @@ async function reset(): Promise<void> {
   awsPairRegistry.clear()
   commandTextsByKey.clear()
   commandNetworkListsByKey.clear()
+  closeAllCommandLocalPortBridges()
   maskedFileStore.dispose()
 }
 

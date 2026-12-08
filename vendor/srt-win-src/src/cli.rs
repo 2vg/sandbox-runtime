@@ -208,6 +208,12 @@ enum Cmd {
         #[command(subcommand)]
         sub: WfpCmd,
     },
+    /// Manage the privileged `srt-win-port-broker` Windows service that issues
+    /// per-command dynamic WFP loopback port leases to non-elevated brokers.
+    PortBroker {
+        #[command(subcommand)]
+        sub: PortBrokerCmd,
+    },
     /// Add/remove explicit ACEs for the sandbox user on file paths
     /// so the sandboxed child can (`grant`) or cannot (`stamp`)
     /// read/write them. State is persisted in the shared state
@@ -259,6 +265,13 @@ enum Cmd {
         /// and the exit code is 19.
         #[arg(long)]
         allow_loopback: bool,
+        /// Per-command localhost TCP/UDP remote port to lease dynamically via
+        /// `srt-win-port-broker` for the lifetime of this command. Repeatable.
+        /// Each port must be >= 2 (port 1 is reserved for the fence probe).
+        /// Fails closed with exit 27 (`port_broker_unavailable`) if the port
+        /// broker service is not installed/running.
+        #[arg(long = "allow-local-port", value_name = "PORT")]
+        allow_local_port: Vec<u16>,
         /// Per-exec read-deny: add an additive `(D;OICI;FA;;;<sb>)`
         /// ACE for the sandbox user on `<PATH>` (and a parent
         /// `FILE_DELETE_CHILD` DENY) for the lifetime of this exec
@@ -370,6 +383,28 @@ enum Cmd {
     Probe {
         #[command(subcommand)]
         sub: ProbeCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PortBrokerCmd {
+    /// Install (or update) and start the `srt-win-port-broker` Windows service
+    /// (self-elevates via UAC if not already admin).
+    Install {
+        #[arg(long)]
+        sublayer_guid: Option<String>,
+    },
+    /// Stop and remove the `srt-win-port-broker` Windows service (self-elevates).
+    Uninstall,
+    /// Print `{installed, running, reachable, protocol_version?, hint?}` JSON
+    /// (non-elevated).
+    Status,
+    /// Run as the Windows Service Control Manager (SCM) entrypoint. Not meant
+    /// to be invoked directly from an interactive shell.
+    #[command(hide = true)]
+    Run {
+        #[arg(long)]
+        sublayer_guid: Option<String>,
     },
 }
 
@@ -1632,6 +1667,19 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 srt_win::user::SANDBOX_GROUP,
                 pu.group_sid,
             );
+            match srt_win::port_broker::install_service(&sl) {
+                Ok(pb) => eprintln!(
+                    "srt-win: port-broker service '{}' ready (protocol v{})",
+                    srt_win::port_broker::SERVICE_NAME,
+                    pb.protocol_version
+                        .unwrap_or(srt_win::port_broker::PROTOCOL_VERSION),
+                ),
+                Err(e) => eprintln!(
+                    "srt-win: warning: port-broker service install failed ({e:#}); \
+                     per-command --allow-local-port will be unavailable until \
+                     `srt-win port-broker install` succeeds",
+                ),
+            }
         }
         Cmd::Uninstall {
             sublayer_guid,
@@ -1734,6 +1782,9 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     .as_ref()
                     .map(|s| s.sandbox_user.clone())
                     .unwrap_or_else(|| user::SANDBOX_USER.into());
+                if let Err(e) = srt_win::port_broker::uninstall_service() {
+                    eprintln!("srt-win: warning: port-broker uninstall: {e:#}");
+                }
                 user::deprovision(&name).context("deprovision sandbox user")?;
                 srt_win::install::clear_setup().context("clear credential + setup marker")?;
                 "Sandbox user, credential, and setup marker removed."
@@ -1762,9 +1813,66 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     "user": user_status_json()?,
                     "wfp": wfp_status(&sl)?,
                     "ambient": ambient_status_json()?,
+                    "port_broker": srt_win::port_broker::service_status(),
                 })
             );
         }
+
+        // ─── port-broker ───────────────────────────────────────────
+        Cmd::PortBroker { sub } => match sub {
+            PortBrokerCmd::Install { sublayer_guid } => {
+                let err_log = std::env::var_os("ProgramData")
+                    .map(std::path::PathBuf::from)
+                    .map(|p| p.join("sandbox-runtime").join("bin").join("last-install-error.txt"));
+                if let Some(code) = maybe_self_elevate(args)? {
+                    if code != 0
+                        && let Some(ref p) = err_log
+                        && let Ok(msg) = std::fs::read_to_string(p)
+                    {
+                        let trimmed = msg.trim();
+                        if !trimmed.is_empty() {
+                            eprintln!("srt-win: {trimmed}");
+                        }
+                    }
+                    std::process::exit(code);
+                }
+                let sl = resolve_sublayer(&sublayer_guid)?;
+                match srt_win::port_broker::install_service(&sl)
+                    .context("install srt-win-port-broker service")
+                {
+                    Ok(st) => {
+                        if let Some(ref p) = err_log {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        println!("{}", serde_json::to_string(&st)?);
+                    }
+                    Err(e) => {
+                        if let Some(ref p) = err_log {
+                            let _ = std::fs::write(p, format!("{e:#}\n"));
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+            PortBrokerCmd::Uninstall => {
+                if let Some(code) = maybe_self_elevate(args)? {
+                    std::process::exit(code);
+                }
+                let removed = srt_win::port_broker::uninstall_service()
+                    .context("uninstall srt-win-port-broker service")?;
+                println!("{}", json!({ "removed": removed }));
+            }
+            PortBrokerCmd::Status => {
+                println!(
+                    "{}",
+                    serde_json::to_string(&srt_win::port_broker::service_status())?
+                );
+            }
+            PortBrokerCmd::Run { sublayer_guid } => {
+                let sl = resolve_sublayer(&sublayer_guid)?;
+                srt_win::port_broker::run_service(sl)?;
+            }
+        },
 
         // ─── user ──────────────────────────────────────────────────
         Cmd::User {
@@ -2815,6 +2923,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
         // ─── exec ──────────────────────────────────────────────────
         Cmd::Exec {
             allow_loopback,
+            allow_local_port,
             deny_read,
             deny_read_except,
             held_by,
@@ -2910,6 +3019,36 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 );
                 std::process::exit(srt_win::probe::EXIT_LOOPBACK_MISMATCH);
             }
+
+            // Acquire dynamic per-command loopback port lease BEFORE starting
+            // the child (only when loopback is closed; when `--allow-loopback`
+            // is installed all loopback ports >= 2 are already permitted).
+            let port_lease_guard = if !allow_local_port.is_empty() && !allow_loopback {
+                match srt_win::port_broker::acquire_lease(&allow_local_port, &sb_sid) {
+                    Ok(g) => {
+                        if !quiet {
+                            eprintln!(
+                                "srt-win: leased dynamic local port(s): {:?}",
+                                g.ports(),
+                            );
+                        }
+                        Some(g)
+                    }
+                    Err(e) if e.is::<srt_win::port_broker::PortBrokerUnavailable>() => {
+                        eprintln!(
+                            "{}",
+                            json!({
+                                "code": "port_broker_unavailable",
+                                "message": e.to_string(),
+                            })
+                        );
+                        std::process::exit(EXIT_PORT_BROKER_UNAVAILABLE);
+                    }
+                    Err(e) => return Err(e.context("exec --allow-local-port")),
+                }
+            } else {
+                None
+            };
 
             // A named session is verified and WATCHED. Not recorded, or gone,
             // this process holds for itself: it lives as long as the command.
@@ -3045,6 +3184,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                 // The session ended first: the tree is gone. What this
                 // command held is released, and the caller is told.
                 Err(e) if e.is::<logon::HolderGone>() => {
+                    drop(port_lease_guard);
                     drop(per_exec_guard);
                     eprintln!("srt-win: error: {e}");
                     eprintln!(
@@ -3058,6 +3198,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                     // restore runs first: `process::exit` skips destructors.
                     if let Some(j) = seclogon_error_json(&e) {
                         eprintln!("{j}");
+                        drop(port_lease_guard);
                         drop(per_exec_guard);
                         std::process::exit(EXIT_SECLOGON_DISABLED);
                     }
@@ -3076,6 +3217,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
                             "message": m.to_string(),
                         })
                     );
+                    drop(port_lease_guard);
                     drop(per_exec_guard);
                     std::process::exit(16);
                 }
@@ -3084,6 +3226,7 @@ fn run(cli: Cli, args: &[OsString]) -> anyhow::Result<()> {
             // password. process::exit skips destructors, so the
             // per-exec restore guard's Drop must be explicit
             // BEFORE it.
+            drop(port_lease_guard);
             drop(per_exec_guard);
             std::process::exit(code as i32);
         }
@@ -3169,6 +3312,9 @@ const EXIT_GRANT_BLOCKED_BY_SESSION: i32 = 24;
 /// while the command ran: the command and everything it started were
 /// terminated. (25 is `state_db::EXIT_PROFILE_BUSY`.)
 const EXIT_SESSION_ENDED: i32 = 26;
+/// `exec --allow-local-port`: the `srt-win-port-broker` Windows service is not
+/// installed or not reachable.
+const EXIT_PORT_BROKER_UNAVAILABLE: i32 = 27;
 
 /// Exit code of `acl forget` / `profile forget` with
 /// `--unless-held-by-others` when another live session runs on a kept
@@ -3568,7 +3714,33 @@ mod tests {
             cli.cmd,
             Cmd::Exec {
                 allow_loopback: false,
+                ref allow_local_port,
                 ..
+            } if allow_local_port.is_empty()
+        ));
+        let cli = Cli::try_parse_from([
+            "srt-win",
+            "exec",
+            "--allow-local-port",
+            "5432",
+            "--allow-local-port",
+            "3000",
+            "--",
+            "cmd.exe",
+        ])
+        .expect("parse allow-local-port");
+        assert!(matches!(
+            cli.cmd,
+            Cmd::Exec {
+                ref allow_local_port,
+                ..
+            } if allow_local_port == &[5432, 3000]
+        ));
+        let cli = Cli::try_parse_from(["srt-win", "port-broker", "status"]).expect("parse status");
+        assert!(matches!(
+            cli.cmd,
+            Cmd::PortBroker {
+                sub: PortBrokerCmd::Status
             }
         ));
         // After `--` it belongs to the target, not to srt-win.

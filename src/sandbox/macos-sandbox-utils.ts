@@ -56,6 +56,8 @@ export interface MacOSSandboxParams {
   allowUnixSockets?: string[]
   allowAllUnixSockets?: boolean
   allowLocalBinding?: boolean
+  /** Specific localhost TCP ports (2–65535) allowed for outbound connections. */
+  allowedLocalPorts?: readonly number[]
   allowMachLookup?: string[]
   readConfig: FsReadRestrictionConfig | undefined
   writeConfig: FsWriteRestrictionConfig | undefined
@@ -1054,6 +1056,7 @@ function generateSandboxProfile({
   allowUnixSockets,
   allowAllUnixSockets,
   allowLocalBinding,
+  allowedLocalPorts,
   allowMachLookup,
   allowPty,
   allowGitConfig = false,
@@ -1071,6 +1074,8 @@ function generateSandboxProfile({
   allowUnixSockets?: string[]
   allowAllUnixSockets?: boolean
   allowLocalBinding?: boolean
+  /** Specific localhost TCP ports (2–65535) allowed for outbound connections. */
+  allowedLocalPorts?: readonly number[]
   allowMachLookup?: string[]
   allowPty?: boolean
   allowGitConfig?: boolean
@@ -1281,6 +1286,16 @@ function generateSandboxProfile({
       profile.push('(allow network-bind (local ip "*:*"))')
       profile.push('(allow network-inbound (local ip "*:*"))')
       profile.push('(allow network-outbound (remote ip "localhost:*"))')
+    } else if (allowedLocalPorts && allowedLocalPorts.length > 0) {
+      // Allow outbound connections to specific localhost ports only (per-command
+      // port-scoped localhost access without opening the rest of loopback).
+      const uniquePorts = [...new Set(allowedLocalPorts)]
+        .filter(p => Number.isInteger(p) && p >= 2 && p <= 65535)
+        .sort((a, b) => a - b)
+      for (const port of uniquePorts) {
+        if (port === httpProxyPort || port === socksProxyPort) continue
+        profile.push(`(allow network-outbound (remote ip "localhost:${port}"))`)
+      }
     }
     // Unix domain sockets for local IPC (SSH agent, Docker, Gradle, etc.)
     // Three separate operations must be allowed:
@@ -1424,6 +1439,7 @@ export function wrapCommandWithSandboxMacOS(
     allowUnixSockets,
     allowAllUnixSockets,
     allowLocalBinding,
+    allowedLocalPorts,
     allowMachLookup,
     readConfig,
     writeConfig,
@@ -1500,6 +1516,7 @@ export function wrapCommandWithSandboxMacOS(
     allowUnixSockets,
     allowAllUnixSockets,
     allowLocalBinding,
+    allowedLocalPorts,
     allowMachLookup,
     allowPty,
     allowGitConfig,
@@ -1539,6 +1556,7 @@ export function wrapCommandWithSandboxMacOS(
   const loopbackReachable =
     needsNetworkRestriction &&
     (allowLocalBinding ||
+      (allowedLocalPorts !== undefined && allowedLocalPorts.length > 0) ||
       httpProxyPort !== undefined ||
       socksProxyPort !== undefined)
   const javaToolOptions = buildJavaToolOptions({

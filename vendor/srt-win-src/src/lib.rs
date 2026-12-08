@@ -41,5 +41,6 @@ pub mod user;
 
 pub mod cert_store;
 pub mod logon;
+pub mod port_broker;
 pub mod probe;
 pub mod runner;

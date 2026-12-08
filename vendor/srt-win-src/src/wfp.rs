@@ -70,12 +70,12 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_UINT16, FWP_UINT64, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_VALUE0, FWP_VALUE0_0,
     FWPM_ACTION0, FWPM_ACTION0_0, FWPM_CONDITION_ALE_USER_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS,
     FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0,
-    FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER0,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SUBLAYER_FLAG_PERSISTENT,
-    FWPM_SUBLAYER0, FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0,
-    FwpmFilterDeleteByKey0, FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0,
-    FwpmSubLayerAdd0, FwpmSubLayerDeleteByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0,
-    FwpmTransactionCommit0,
+    FWPM_FILTER_ENUM_TEMPLATE0, FWPM_FILTER_FLAG_PERSISTENT, FWPM_FILTER_FLAGS, FWPM_FILTER0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION_FLAG_DYNAMIC,
+    FWPM_SESSION0, FWPM_SUBLAYER_FLAG_PERSISTENT, FWPM_SUBLAYER0, FwpmEngineClose0,
+    FwpmEngineOpen0, FwpmFilterAdd0, FwpmFilterCreateEnumHandle0, FwpmFilterDeleteByKey0,
+    FwpmFilterDestroyEnumHandle0, FwpmFilterEnum0, FwpmFreeMemory0, FwpmSubLayerAdd0,
+    FwpmSubLayerDeleteByKey0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
 use windows::core::{GUID, PCWSTR, PWSTR};
 
@@ -173,6 +173,37 @@ impl EngineHandle {
                 }));
             }
             return Err(anyhow!("FwpmEngineOpen0 failed: 0x{rc:08x}"));
+        }
+        Ok(Self(h))
+    }
+    fn open_dynamic() -> Result<Self> {
+        let mut h = HANDLE::default();
+        let mut name_w = wstr("srt-win-port-broker");
+        let mut desc_w = wstr("sandbox-runtime dynamic loopback port lease");
+        let mut session = FWPM_SESSION0::default();
+        session.displayData = FWPM_DISPLAY_DATA0 {
+            name: PWSTR(name_w.as_mut_ptr()),
+            description: PWSTR(desc_w.as_mut_ptr()),
+        };
+        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+        // RPC_C_AUTHN_DEFAULT
+        let rc = unsafe {
+            FwpmEngineOpen0(
+                PCWSTR::null(),
+                0xFFFF_FFFF,
+                None,
+                Some(&session),
+                &mut h,
+            )
+        };
+        if rc != 0 {
+            if is_bfe_access_denied(rc) {
+                return Err(anyhow::Error::new(WfpAccessDenied {
+                    call: "FwpmEngineOpen0(dynamic)",
+                    rc,
+                }));
+            }
+            return Err(anyhow!("FwpmEngineOpen0(dynamic) failed: 0x{rc:08x}"));
         }
         Ok(Self(h))
     }
@@ -358,6 +389,7 @@ impl FilterTag {
 /// historical; the filter carries no user condition.)
 pub(crate) const KIND_PERMIT_PROXY: &str = "permit-loopback-user";
 pub(crate) const KIND_PERMIT_OPEN: &str = "permit-loopback-open";
+pub(crate) const KIND_PERMIT_DYNAMIC: &str = "permit-loopback-dynamic";
 pub(crate) const KIND_BLOCK_USER: &str = "block-user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -546,13 +578,14 @@ fn delete_tagged_filters(engine: &EngineHandle, sublayer: &GUID) -> Result<usize
 // ────────────────────── install / uninstall ──────────────────────
 
 #[allow(clippy::too_many_arguments)]
-fn add_filter(
+fn add_filter_with_flags(
     engine: HANDLE,
     sublayer: &GUID,
     layer: GUID,
     name: &str,
     weight: u64,
     action: FWP_ACTION_TYPE,
+    flags: FWPM_FILTER_FLAGS,
     conditions: &mut [FWPM_FILTER_CONDITION0],
     tag_bytes: &mut [u8],
 ) -> Result<()> {
@@ -566,7 +599,7 @@ fn add_filter(
         name: PWSTR(name_w.as_mut_ptr()),
         description: PWSTR(desc_w.as_mut_ptr()),
     };
-    filter.flags = FWPM_FILTER_FLAG_PERSISTENT;
+    filter.flags = flags;
     filter.layerKey = layer;
     filter.subLayerKey = *sublayer;
     filter.weight = fwp_uint64(&mut weight_slot);
@@ -591,6 +624,145 @@ fn add_filter(
         return Err(anyhow!("FwpmFilterAdd0({name}): 0x{rc:08x}"));
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_filter(
+    engine: HANDLE,
+    sublayer: &GUID,
+    layer: GUID,
+    name: &str,
+    weight: u64,
+    action: FWP_ACTION_TYPE,
+    conditions: &mut [FWPM_FILTER_CONDITION0],
+    tag_bytes: &mut [u8],
+) -> Result<()> {
+    add_filter_with_flags(
+        engine,
+        sublayer,
+        layer,
+        name,
+        weight,
+        action,
+        FWPM_FILTER_FLAG_PERSISTENT,
+        conditions,
+        tag_bytes,
+    )
+}
+
+/// Active dynamic WFP lease granting `sandbox_user_sid` outbound loopback
+/// access to specific remote ports for the lifetime of this guard.
+///
+/// Backed by an `FWPM_SESSION_FLAG_DYNAMIC` engine handle: dropping this
+/// guard (or process termination) closes the session and the Windows kernel
+/// automatically removes every filter added under it.
+pub struct DynamicPortLease {
+    _engine: EngineHandle,
+}
+
+/// Open a dynamic WFP session under `sublayer` that permits `sandbox_user_sid`
+/// to connect to `127.0.0.0/8` (v4) and `::1` (v6) on each port in `ports`.
+///
+/// Every port must be `>= 2` (`0` is invalid for TCP/UDP remote ports and
+/// [`LOOPBACK_PROBE_PORT`] (`1`) must remain blocked for the fence probe).
+pub fn open_dynamic_port_lease(
+    sublayer: &GUID,
+    sandbox_user_sid: &str,
+    ports: &[u16],
+) -> Result<DynamicPortLease> {
+    if ports.is_empty() {
+        return Err(anyhow!("dynamic port lease requires at least one port"));
+    }
+    for &p in ports {
+        if p <= LOOPBACK_PROBE_PORT {
+            return Err(anyhow!(
+                "port {p} cannot be leased (must be >= {})",
+                LOOPBACK_PROBE_PORT + 1
+            ));
+        }
+    }
+    let sd_user = OwnedSd::from_sddl(&sddl_sandbox_user(sandbox_user_sid))
+        .context("build dynamic lease sandbox-user SD")?;
+    let engine = EngineHandle::open_dynamic()?;
+    let rc = unsafe { FwpmTransactionBegin0(engine.h(), 0) };
+    if rc != 0 {
+        return Err(anyhow!("FwpmTransactionBegin0(dynamic): 0x{rc:08x}"));
+    }
+    struct AbortOnDrop(HANDLE);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = FwpmTransactionAbort0(self.0);
+            }
+        }
+    }
+    let abort = AbortOnDrop(engine.h());
+
+    let mut sd_user_blob = sd_byte_blob(&sd_user);
+    let mut v4_loop = FWP_V4_ADDR_AND_MASK {
+        addr: 0x7F00_0000,
+        mask: 0xFF00_0000,
+    };
+    let mut v6_loop = FWP_BYTE_ARRAY16 {
+        byteArray16: [0; 16],
+    };
+    v6_loop.byteArray16[15] = 1;
+
+    for (layer, label) in [
+        (FWPM_LAYER_ALE_AUTH_CONNECT_V4, "v4"),
+        (FWPM_LAYER_ALE_AUTH_CONNECT_V6, "v6"),
+    ] {
+        let v4 = label == "v4";
+        for &port in ports {
+            let name = format!("srt-win-{label}-{KIND_PERMIT_DYNAMIC}-{port}");
+            let mut tag =
+                FilterTag::user(KIND_PERMIT_DYNAMIC, sandbox_user_sid, Some((port, port)))
+                    .to_blob_bytes();
+            let mut range = [FWP_RANGE0 {
+                valueLow: fwp_uint16(port),
+                valueHigh: fwp_uint16(port),
+            }];
+            let mut conds =
+                loopback_permit_conditions(v4, &mut v4_loop, &mut v6_loop, &mut range);
+            conds.push(cond_sd(FWPM_CONDITION_ALE_USER_ID, &mut sd_user_blob));
+            add_filter_with_flags(
+                engine.h(),
+                sublayer,
+                layer,
+                &name,
+                W_LOOPBACK,
+                FWP_ACTION_PERMIT,
+                FWPM_FILTER_FLAGS(0),
+                &mut conds,
+                &mut tag,
+            )?;
+        }
+    }
+
+    let rc = unsafe { FwpmTransactionCommit0(engine.h()) };
+    if rc != 0 {
+        return Err(anyhow!("FwpmTransactionCommit0(dynamic): 0x{rc:08x}"));
+    }
+    std::mem::forget(abort);
+    Ok(DynamicPortLease { _engine: engine })
+}
+
+/// Format a GUID in canonical lowercase `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx` form.
+pub fn format_guid(g: &GUID) -> String {
+    format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1,
+        g.data2,
+        g.data3,
+        g.data4[0],
+        g.data4[1],
+        g.data4[2],
+        g.data4[3],
+        g.data4[4],
+        g.data4[5],
+        g.data4[6],
+        g.data4[7],
+    )
 }
 
 // SDDL builder for the `ALE_USER_ID` security descriptor.
@@ -1215,6 +1387,7 @@ mod tests {
         let g2 = parse_guid("{2c5d0ad6-5f3b-4d4e-9b8f-1a3e7c9d0b21}").unwrap();
         assert_eq!(g1, g2);
         assert_eq!(g1, DEFAULT_SUBLAYER_GUID);
+        assert_eq!(format_guid(&g1), "2c5d0ad6-5f3b-4d4e-9b8f-1a3e7c9d0b21");
     }
 
     #[test]

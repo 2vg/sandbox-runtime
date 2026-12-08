@@ -98,6 +98,12 @@ export type WindowsSandboxErrorCode =
    * with `network.allowLocalBinding` (`srt-win` exit 19).
    */
   | 'wfp_loopback_mismatch'
+  /**
+   * `network.allowedLocalPorts` was requested on Windows, but the privileged
+   * `srt-win-port-broker` Windows service is not installed or not reachable
+   * (`srt-win` exit 27).
+   */
+  | 'port_broker_unavailable'
   /** `srt-win` predates `--allow-loopback`; `network.allowLocalBinding` needs a newer one. */
   | 'srt_win_too_old'
   /** `srt-win user trust-ca` exited non-zero. */
@@ -556,6 +562,11 @@ export interface WindowsSandboxParams {
    * true, with a proxy, `no_proxy` names the loopback hosts.
    */
   allowLoopback?: boolean
+  /**
+   * Specific localhost TCP ports (2–65535) leased dynamically via the
+   * `srt-win-port-broker` Windows service for the lifetime of this command.
+   */
+  allowedLocalPorts?: readonly number[]
   /**
    * `mode: 'mask'` credential env vars — sentinel values the
    * sandboxed child should see in place of the real credentials.
@@ -2993,6 +3004,16 @@ function parseSrtWinLaunchError(
           'exec',
         )
       }
+      // Exit 27: per-command local ports requested, but srt-win-port-broker
+      // service is not installed or not running.
+      if (j.code === 'port_broker_unavailable') {
+        return new WindowsSandboxError(
+          'port_broker_unavailable',
+          j.message ??
+            'srt-win-port-broker service is not installed or not running — run `srt-win port-broker install`',
+          'exec',
+        )
+      }
       if (j.code === 'seclogon_disabled') {
         const state = j.state === 'missing' ? 'missing' : 'disabled'
         return Object.assign(
@@ -4409,9 +4430,15 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   // SID, and is not fenced).
   delete generated.NO_PROXY
   delete generated.no_proxy
-  // With loopback open the fence permits direct loopback connects, so the
-  // loopback hosts (only: private networks are still fenced) skip the proxy.
-  if (p.allowLoopback && (p.httpProxyPort || p.socksProxyPort)) {
+  const localPorts = [...new Set(p.allowedLocalPorts ?? [])]
+    .filter(port => Number.isInteger(port) && port >= 2 && port <= 65535)
+    .sort((a, b) => a - b)
+  // With loopback open (or specific local ports leased), direct loopback
+  // connects to permitted ports bypass the proxy so clients hit localhost directly.
+  if (
+    (p.allowLoopback || localPorts.length > 0) &&
+    (p.httpProxyPort || p.socksProxyPort)
+  ) {
     generated.no_proxy = WINDOWS_LOOPBACK_NO_PROXY
   }
 
@@ -4437,6 +4464,7 @@ export function wrapCommandWithSandboxWindows(p: WindowsSandboxParams): {
   argv.push('--write-restricted-token')
   for (const r of p.writeRoots ?? []) argv.push('--write-root', r)
   if (p.allowLoopback) argv.push('--allow-loopback')
+  for (const port of localPorts) argv.push('--allow-local-port', `${port}`)
   for (const d of p.denyRead ?? []) argv.push('--deny-read', d)
   for (const a of p.denyReadExcept ?? []) argv.push('--deny-read-except', a)
   for (const d of p.denyWrite ?? []) argv.push('--deny-write', d)
@@ -4811,4 +4839,106 @@ export async function checkWindowsDependenciesAsync(
     getWindowsWfpStatusAsync({ sublayerGuid: opts.sublayerGuid, srtWin }),
   ])
   return interpretDependencyProbes(opts, user, () => wfp)
+}
+
+// ────────────────────────────────────────────────────────────────────
+// Port Broker service (per-command dynamic WFP loopback port leases)
+// ────────────────────────────────────────────────────────────────────
+
+export interface WindowsPortBrokerStatus {
+  installed: boolean
+  running: boolean
+  reachable: boolean
+  protocolVersion?: number
+  hint?: string
+}
+
+interface RawPortBrokerStatus {
+  installed: boolean
+  running: boolean
+  reachable: boolean
+  protocol_version?: number
+  hint?: string
+}
+
+function mapPortBrokerStatus(
+  raw: RawPortBrokerStatus,
+): WindowsPortBrokerStatus {
+  return {
+    installed: Boolean(raw.installed),
+    running: Boolean(raw.running),
+    reachable: Boolean(raw.reachable),
+    ...(raw.protocol_version !== undefined
+      ? { protocolVersion: raw.protocol_version }
+      : {}),
+    ...(raw.hint !== undefined ? { hint: raw.hint } : {}),
+  }
+}
+
+export function getWindowsPortBrokerStatus(
+  opts: { srtWin?: SrtWinSpawn } = {},
+): WindowsPortBrokerStatus {
+  const raw = runSrtWinJson<RawPortBrokerStatus>(['port-broker', 'status'], {
+    srtWin: opts.srtWin,
+  })
+  return mapPortBrokerStatus(raw)
+}
+
+export async function getWindowsPortBrokerStatusAsync(
+  opts: { srtWin?: SrtWinSpawn } = {},
+): Promise<WindowsPortBrokerStatus> {
+  const raw = await runSrtWinJsonAsync<RawPortBrokerStatus>(
+    ['port-broker', 'status'],
+    { srtWin: opts.srtWin },
+  )
+  return mapPortBrokerStatus(raw)
+}
+
+export function installWindowsPortBroker(
+  opts: { sublayerGuid?: string; srtWin?: SrtWinSpawn } = {},
+): { cancelled: boolean; status?: WindowsPortBrokerStatus } {
+  const args = ['port-broker', 'install']
+  if (opts.sublayerGuid) args.push('--sublayer-guid', opts.sublayerGuid)
+  const r = runSrtWin(args, { srtWin: opts.srtWin, timeoutMs: 120_000 })
+  if (r.status === 10) return { cancelled: true }
+  const raw = parseSrtWinJson<RawPortBrokerStatus>(args, r)
+  return { cancelled: false, status: mapPortBrokerStatus(raw) }
+}
+
+export async function installWindowsPortBrokerAsync(
+  opts: { sublayerGuid?: string; srtWin?: SrtWinSpawn } = {},
+): Promise<{ cancelled: boolean; status?: WindowsPortBrokerStatus }> {
+  const args = ['port-broker', 'install']
+  if (opts.sublayerGuid) args.push('--sublayer-guid', opts.sublayerGuid)
+  const r = await runSrtWinAsync(args, {
+    srtWin: opts.srtWin,
+    timeoutMs: 120_000,
+  })
+  if (r.status === 10) return { cancelled: true }
+  if (r.status !== 0) {
+    const detail = (r.stderr || r.stdout || '').trim()
+    throw new Error(
+      `srt-win ${args.join(' ')} exited ${r.status ?? 'signal'}${detail ? `: ${detail}` : ''}`,
+    )
+  }
+  // When self-elevated via ShellExecuteExW(runas), the elevated child's stdout
+  // is not attached to the parent's pipe, so query live status non-elevated.
+  const status = await getWindowsPortBrokerStatusAsync({ srtWin: opts.srtWin })
+  return { cancelled: false, status }
+}
+
+export function uninstallWindowsPortBroker(
+  opts: { srtWin?: SrtWinSpawn } = {},
+): { cancelled: boolean; removed: boolean } {
+  const args = ['port-broker', 'uninstall']
+  const r = runSrtWin(args, { srtWin: opts.srtWin, timeoutMs: 120_000 })
+  if (r.status === 10) return { cancelled: true, removed: false }
+  if (r.status !== 0) {
+    const detail = (r.stderr || r.stdout || '').trim()
+    throw new Error(
+      `srt-win ${args.join(' ')} exited ${r.status ?? 'signal'}${detail ? `: ${detail}` : ''}`,
+    )
+  }
+  const status = getWindowsPortBrokerStatus({ srtWin: opts.srtWin })
+  return { cancelled: false, removed: !status.installed }
 }

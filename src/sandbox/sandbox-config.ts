@@ -740,6 +740,18 @@ export const NetworkConfigSchema = z.object({
         'on localhost becomes reachable, including any local proxy or ' +
         'forwarder that would carry traffic off the machine.',
     ),
+  allowedLocalPorts: z
+    .array(z.number().int().min(2).max(65535))
+    .optional()
+    .describe(
+      'Specific localhost TCP ports (2–65535) that sandboxed commands may ' +
+        'connect to directly without opening all of loopback. macOS: emitted ' +
+        'as per-command Seatbelt `(allow network-outbound (remote ip "localhost:<port>"))` ' +
+        'rules. Linux: bridged per command into the isolated network namespace ' +
+        'via private Unix-domain sockets and socat. Windows: dynamically leased ' +
+        'for the command lifetime via the privileged `srt-win-port-broker` ' +
+        'service (`FWPM_SESSION_FLAG_DYNAMIC`).',
+    ),
   allowMachLookup: z
     .array(
       z.string().refine(

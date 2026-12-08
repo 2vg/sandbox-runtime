@@ -4,6 +4,7 @@ import { realPathOf, wayTo } from '../utils/real-path.js'
 import { whichSync } from '../utils/which.js'
 import { randomBytes } from 'node:crypto'
 import * as fs from 'fs'
+import * as net from 'node:net'
 import { spawn, spawnSync } from 'node:child_process'
 import type { ChildProcess } from 'node:child_process'
 import { endianness, tmpdir } from 'node:os'
@@ -44,6 +45,98 @@ export interface LinuxNetworkBridgeContext {
   socksProxyPort: number
 }
 
+export interface LinuxLocalPortBridge {
+  port: number
+  socketPath: string
+}
+
+export interface LinuxLocalPortBridgeHandle {
+  bridges: LinuxLocalPortBridge[]
+  close(): void
+}
+
+/**
+ * Create per-command host-side Unix-domain socket forwarders for specific
+ * localhost TCP ports so a `bwrap --unshare-net` sandbox can reach ONLY those
+ * ports via in-sandbox `socat` relays.
+ */
+export async function createLinuxLocalPortBridges(
+  ports: readonly number[],
+): Promise<LinuxLocalPortBridgeHandle> {
+  const uniquePorts = [...new Set(ports)]
+    .filter(p => Number.isInteger(p) && p >= 2 && p <= 65535)
+    .sort((a, b) => a - b)
+  const servers: net.Server[] = []
+  const bridges: LinuxLocalPortBridge[] = []
+  const openSockets = new Set<net.Socket>()
+
+  const close = (): void => {
+    for (const sock of openSockets) sock.destroy()
+    openSockets.clear()
+    for (const srv of servers) {
+      try {
+        srv.close()
+      } catch {
+        // Ignore already closed.
+      }
+    }
+    for (const b of bridges) {
+      try {
+        if (fs.existsSync(b.socketPath)) fs.unlinkSync(b.socketPath)
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+  }
+
+  try {
+    for (const port of uniquePorts) {
+      const id = randomBytes(8).toString('hex')
+      const socketPath = join(tmpdir(), `srt-lp-${port}-${id}.sock`)
+      const srv = net.createServer(client => {
+        openSockets.add(client)
+        const upstream = net.connect({ host: '127.0.0.1', port })
+        openSockets.add(upstream)
+        const cleanup = () => {
+          openSockets.delete(client)
+          openSockets.delete(upstream)
+        }
+        client.on('error', () => upstream.destroy())
+        upstream.on('error', () => client.destroy())
+        client.once('close', () => {
+          upstream.destroy()
+          cleanup()
+        })
+        upstream.once('close', () => {
+          client.destroy()
+          cleanup()
+        })
+        client.pipe(upstream)
+        upstream.pipe(client)
+      })
+      await new Promise<void>((resolve, reject) => {
+        srv.once('error', reject)
+        srv.listen(socketPath, () => {
+          srv.removeListener('error', reject)
+          try {
+            fs.chmodSync(socketPath, 0o600)
+          } catch {
+            // Best-effort on filesystems without chmod.
+          }
+          resolve()
+        })
+      })
+      srv.unref()
+      servers.push(srv)
+      bridges.push({ port, socketPath })
+    }
+    return { bridges, close }
+  } catch (err) {
+    close()
+    throw err
+  }
+}
+
 export interface LinuxSandboxParams {
   command: string
   /** Attribution key encoded for violation correlation; defaults to
@@ -52,6 +145,8 @@ export interface LinuxSandboxParams {
   needsNetworkRestriction: boolean
   httpSocketPath?: string
   socksSocketPath?: string
+  /** Per-command host-side Unix sockets bridging specific localhost TCP ports into the netns. */
+  localPortBridges?: readonly LinuxLocalPortBridge[]
   httpProxyPort?: number
   socksProxyPort?: number
   /** Per-session proxy auth token; embedded in proxy env URLs. */
@@ -1788,15 +1883,17 @@ const RELAYS_LISTEN = [
 
 /**
  * Build the command that runs inside the sandbox.
- * Sets up HTTP proxy on port 3128 and SOCKS proxy on port 1080
+ * Sets up HTTP proxy on port 3128, SOCKS proxy on port 1080, and any
+ * per-command localhost port relays before applying seccomp.
  */
 function buildSandboxCommand(
-  httpSocketPath: string,
-  socksSocketPath: string,
+  httpSocketPath: string | undefined,
+  socksSocketPath: string | undefined,
   userCommand: string,
   applySeccompPrefix: string | undefined,
   shell?: string,
   socatPath?: string,
+  localPortBridges?: readonly LinuxLocalPortBridge[],
 ): string {
   // Default to bash for backward compatibility
   const shellPath = shell || 'bash'
@@ -1813,21 +1910,77 @@ function buildSandboxCommand(
   // is ::1 and that tries no second address. So the family is named: IPv6 with
   // IPv4 mapped in, which serves both, and IPv4 alone where that fails.
   const relay = (port: number, socketPath: string): string =>
-    `{ ${socat} TCP6-LISTEN:${port},ipv6only=0,${listen} UNIX-CONNECT:${socketPath} || ` +
-    `exec ${socat} TCP4-LISTEN:${port},${listen} UNIX-CONNECT:${socketPath}; } >/dev/null 2>&1 &`
-  const socatCommands = [
-    relay(3128, httpSocketPath),
-    '_srt_http=$!',
-    relay(1080, socksSocketPath),
-    '_srt_socks=$!',
-    // The trap saves the status the script is exiting with and exits with
-    // it. A bare `exit` inside an EXIT trap is not portable: bash and dash
-    // keep the script's status, zsh takes the status of the trap's own last
-    // command (the kill), so under zsh a failing command reported 0. Single
-    // quotes, so $? and $rc are read when the trap runs, not when it is set.
-    "trap 'rc=$?; kill %1 %2 2>/dev/null; exit $rc' EXIT",
-    ...RELAYS_LISTEN,
-  ]
+    `{ ${socat} TCP6-LISTEN:${port},ipv6only=0,${listen} UNIX-CONNECT:${quote([socketPath])} || ` +
+    `exec ${socat} TCP4-LISTEN:${port},${listen} UNIX-CONNECT:${quote([socketPath])}; } >/dev/null 2>&1 &`
+
+  const hasProxy = Boolean(httpSocketPath && socksSocketPath)
+  const extraBridges = (localPortBridges ?? []).filter(b => {
+    if (hasProxy && (b.port === 3128 || b.port === 1080)) {
+      throw new Error(
+        `allowedLocalPorts port ${b.port} conflicts with Linux sandbox internal proxy relay port`,
+      )
+    }
+    return true
+  })
+
+  const relayPairs: Array<{ port: number; socketPath: string }> = []
+  if (hasProxy) {
+    relayPairs.push(
+      { port: 3128, socketPath: httpSocketPath! },
+      { port: 1080, socketPath: socksSocketPath! },
+    )
+  }
+  for (const b of extraBridges) {
+    relayPairs.push({ port: b.port, socketPath: b.socketPath })
+  }
+
+  const socatCommands: string[] = []
+  if (extraBridges.length === 0 && hasProxy) {
+    // Keep exact legacy shell layout when no localPortBridges are used.
+    socatCommands.push(
+      relay(3128, httpSocketPath!),
+      '_srt_http=$!',
+      relay(1080, socksSocketPath!),
+      '_srt_socks=$!',
+      "trap 'rc=$?; kill %1 %2 2>/dev/null; exit $rc' EXIT",
+      ...RELAYS_LISTEN,
+    )
+  } else {
+    const pidVars: string[] = []
+    relayPairs.forEach((pair, idx) => {
+      const varName = `_srt_r${idx}`
+      socatCommands.push(relay(pair.port, pair.socketPath), `${varName}=$!`)
+      pidVars.push(`"$${varName}"`)
+    })
+    const pidList = pidVars.join(' ')
+    const unsetVars = relayPairs.map((_, idx) => `_srt_r${idx}`).join(' ')
+    const totalRelays = relayPairs.length
+    const waitLines = [
+      '_srt_since=',
+      `while [ -r /proc/net/sockstat ] && kill -0 ${pidList} 2>/dev/null; do`,
+      '  _srt_up=0',
+      '  for _srt_counts in /proc/net/sockstat /proc/net/sockstat6; do',
+      '    [ -r "$_srt_counts" ] || continue',
+      '    while read -r _srt_kind _srt_skip _srt_inuse _srt_skip; do',
+      '      case "$_srt_kind" in TCP: | TCP6:) _srt_up=$((_srt_up + _srt_inuse)); break ;; esac',
+      '    done < "$_srt_counts"',
+      '  done',
+      `  [ "$_srt_up" -lt ${totalRelays} ] || break`,
+      '  read -r _srt_now _srt_skip 2>/dev/null < /proc/uptime || break',
+      '  _srt_now=1${_srt_now%.*}${_srt_now#*.}',
+      '  [ "$((_srt_now - ${_srt_since:=$_srt_now}))" -lt 30 ] || break',
+      'done',
+      `unset _srt_since _srt_now _srt_up _srt_counts _srt_kind _srt_skip _srt_inuse`,
+    ]
+    socatCommands.push(
+      `trap 'rc=$?; kill ${pidList} 2>/dev/null; exit $rc' EXIT`,
+      ...waitLines,
+      // Keep pid vars unset only after trap doesn't need them? Trap expands at EXIT,
+      // so leave pid vars defined until process exit (only unset loop temps above).
+      `: ${unsetVars ? '' : ''}`,
+    )
+    socatCommands.pop()
+  }
 
   // apply-seccomp runs after socat so socat can still create Unix sockets.
   if (applySeccompPrefix) {
@@ -3538,6 +3691,7 @@ export async function wrapCommandWithSandboxLinux(
     needsNetworkRestriction,
     httpSocketPath,
     socksSocketPath,
+    localPortBridges,
     httpProxyPort,
     socksProxyPort,
     proxyAuthToken,
@@ -3775,6 +3929,17 @@ export async function wrapCommandWithSandboxLinux(
           )
         }
       }
+      // Bind any per-command localhost port bridge sockets into the sandbox.
+      if (localPortBridges && localPortBridges.length > 0) {
+        for (const bridge of localPortBridges) {
+          if (!fs.existsSync(bridge.socketPath)) {
+            throw new Error(
+              `Linux local-port bridge socket for port ${bridge.port} does not exist: ${bridge.socketPath}`,
+            )
+          }
+          bwrapArgs.push('--bind', bridge.socketPath, bridge.socketPath)
+        }
+      }
       // If no sockets provided, network is completely blocked (--unshare-net without proxy)
     }
 
@@ -3887,14 +4052,19 @@ export async function wrapCommandWithSandboxLinux(
     // With network restrictions, route the command through buildSandboxCommand
     // so socat starts before seccomp is applied. Otherwise invoke apply-seccomp
     // directly if we have a binary.
-    if (needsNetworkRestriction && httpSocketPath && socksSocketPath) {
+    const hasProxyRelays = Boolean(httpSocketPath && socksSocketPath)
+    const hasLocalPortRelays = Boolean(
+      localPortBridges && localPortBridges.length > 0,
+    )
+    if (needsNetworkRestriction && (hasProxyRelays || hasLocalPortRelays)) {
       const sandboxCommand = buildSandboxCommand(
-        httpSocketPath,
-        socksSocketPath,
+        hasProxyRelays ? httpSocketPath : undefined,
+        hasProxyRelays ? socksSocketPath : undefined,
         command,
         applySeccompPrefix,
         shell,
         socatPath,
+        localPortBridges,
       )
       bwrapArgs.push(sandboxCommand)
     } else if (applySeccompPrefix) {
