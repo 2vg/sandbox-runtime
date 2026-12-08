@@ -48,6 +48,16 @@ export interface LinuxNetworkBridgeContext {
 export interface LinuxLocalPortBridge {
   port: number
   socketPath: string
+  /**
+   * - `'forward'`: host already has a listener on `127.0.0.1:<port>` (e.g. DB/API).
+   *   In-sandbox `socat` listens on TCP `<port>` and connects to host Unix socket `socketPath`.
+   * - `'reverse'`: host port `<port>` is free (e.g. dev server like Vite started inside the
+   *   sandbox). Host listens on `127.0.0.1:<port>` and connects to `socketPath`, while
+   *   in-sandbox `socat` listens on `UNIX-LISTEN:<socketPath>` and connects to `127.0.0.1:<port>`.
+   */
+  direction: 'forward' | 'reverse'
+  /** Private temp dir (`0o700`) mounted writable into bwrap for `'reverse'` bridges. */
+  socketDir?: string
 }
 
 export interface LinuxLocalPortBridgeHandle {
@@ -55,10 +65,41 @@ export interface LinuxLocalPortBridgeHandle {
   close(): void
 }
 
+function pipePair(
+  a: net.Socket,
+  b: net.Socket,
+  openSockets: Set<net.Socket>,
+): void {
+  openSockets.add(a)
+  openSockets.add(b)
+  const cleanup = () => {
+    openSockets.delete(a)
+    openSockets.delete(b)
+  }
+  a.on('error', () => b.destroy())
+  b.on('error', () => a.destroy())
+  a.once('close', () => {
+    b.destroy()
+    cleanup()
+  })
+  b.once('close', () => {
+    a.destroy()
+    cleanup()
+  })
+  a.pipe(b)
+  b.pipe(a)
+}
+
 /**
- * Create per-command host-side Unix-domain socket forwarders for specific
- * localhost TCP ports so a `bwrap --unshare-net` sandbox can reach ONLY those
- * ports via in-sandbox `socat` relays.
+ * Create per-command host-side Unix-domain socket bridges for specific
+ * localhost TCP ports so a `bwrap --unshare-net` sandbox has parity with macOS
+ * and Windows `allowedLocalPorts`:
+ * - If a host service is already listening on `127.0.0.1:<port>`, opens a
+ *   `'forward'` bridge (sandbox TCP `<port>` -> host `127.0.0.1:<port>`).
+ * - If host port `<port>` is free, opens a `'reverse'` bridge (host
+ *   `127.0.0.1:<port>` -> sandbox TCP `<port>`) so a dev server started inside
+ *   the sandbox can bind `<port>` cleanly and be reached from the host browser
+ *   (and from other sandboxed commands via forward bridging).
  */
 export async function createLinuxLocalPortBridges(
   ports: readonly number[],
@@ -82,7 +123,11 @@ export async function createLinuxLocalPortBridges(
     }
     for (const b of bridges) {
       try {
-        if (fs.existsSync(b.socketPath)) fs.unlinkSync(b.socketPath)
+        if (b.socketDir) {
+          fs.rmSync(b.socketDir, { recursive: true, force: true })
+        } else if (fs.existsSync(b.socketPath)) {
+          fs.unlinkSync(b.socketPath)
+        }
       } catch {
         // Best-effort cleanup.
       }
@@ -91,28 +136,56 @@ export async function createLinuxLocalPortBridges(
 
   try {
     for (const port of uniquePorts) {
+      // Probe by attempting to bind `127.0.0.1:<port>` on the host.
+      // EADDRINUSE / EACCES -> host service already owns the port -> forward bridge.
+      // Success -> host port is free -> keep listening as a reverse bridge for
+      // a server started inside the sandbox (e.g. Vite dev server).
+      let reverseSocketPath = ''
+      const revSrv = net.createServer(client => {
+        if (!reverseSocketPath) {
+          client.destroy()
+          return
+        }
+        const upstream = net.connect(reverseSocketPath)
+        pipePair(client, upstream, openSockets)
+      })
+      const boundReverse = await new Promise<boolean>((resolve, reject) => {
+        const onError = (err: NodeJS.ErrnoException) => {
+          revSrv.removeAllListeners('listening')
+          if (err.code === 'EADDRINUSE' || err.code === 'EACCES') {
+            resolve(false)
+          } else {
+            reject(err)
+          }
+        }
+        revSrv.once('error', onError)
+        revSrv.listen({ host: '127.0.0.1', port, exclusive: true }, () => {
+          revSrv.removeListener('error', onError)
+          resolve(true)
+        })
+      })
+
+      if (boundReverse) {
+        const socketDir = fs.mkdtempSync(join(tmpdir(), `srt-lp-${port}-`))
+        try {
+          fs.chmodSync(socketDir, 0o700)
+        } catch {
+          // Best-effort on filesystems without chmod.
+        }
+        const socketPath = join(socketDir, 'rev.sock')
+        reverseSocketPath = socketPath
+        revSrv.unref()
+        servers.push(revSrv)
+        bridges.push({ port, socketPath, direction: 'reverse', socketDir })
+        continue
+      }
+
+      // Host already has a listener on this port -> forward bridge.
       const id = randomBytes(8).toString('hex')
       const socketPath = join(tmpdir(), `srt-lp-${port}-${id}.sock`)
       const srv = net.createServer(client => {
-        openSockets.add(client)
         const upstream = net.connect({ host: '127.0.0.1', port })
-        openSockets.add(upstream)
-        const cleanup = () => {
-          openSockets.delete(client)
-          openSockets.delete(upstream)
-        }
-        client.on('error', () => upstream.destroy())
-        upstream.on('error', () => client.destroy())
-        client.once('close', () => {
-          upstream.destroy()
-          cleanup()
-        })
-        upstream.once('close', () => {
-          client.destroy()
-          cleanup()
-        })
-        client.pipe(upstream)
-        upstream.pipe(client)
+        pipePair(client, upstream, openSockets)
       })
       await new Promise<void>((resolve, reject) => {
         srv.once('error', reject)
@@ -128,7 +201,7 @@ export async function createLinuxLocalPortBridges(
       })
       srv.unref()
       servers.push(srv)
-      bridges.push({ port, socketPath })
+      bridges.push({ port, socketPath, direction: 'forward' })
     }
     return { bridges, close }
   } catch (err) {
@@ -1886,7 +1959,7 @@ const RELAYS_LISTEN = [
  * Sets up HTTP proxy on port 3128, SOCKS proxy on port 1080, and any
  * per-command localhost port relays before applying seccomp.
  */
-function buildSandboxCommand(
+export function buildSandboxCommand(
   httpSocketPath: string | undefined,
   socksSocketPath: string | undefined,
   userCommand: string,
@@ -1909,9 +1982,14 @@ function buildSandboxCommand(
   // nothing listens; one that takes IPv4 refuses a client to which `localhost`
   // is ::1 and that tries no second address. So the family is named: IPv6 with
   // IPv4 mapped in, which serves both, and IPv4 alone where that fails.
-  const relay = (port: number, socketPath: string): string =>
+  const forwardRelay = (port: number, socketPath: string): string =>
     `{ ${socat} TCP6-LISTEN:${port},ipv6only=0,${listen} UNIX-CONNECT:${quote([socketPath])} || ` +
     `exec ${socat} TCP4-LISTEN:${port},${listen} UNIX-CONNECT:${quote([socketPath])}; } >/dev/null 2>&1 &`
+  // Reverse relay: listens on a mounted Unix socket created inside the sandbox
+  // and connects to a server bound on 127.0.0.1:<port> inside the netns (e.g.
+  // a Vite dev server), leaving TCP <port> free inside bwrap.
+  const reverseRelay = (port: number, socketPath: string): string =>
+    `${socat} UNIX-LISTEN:${quote([socketPath])},fork,reuseaddr,mode=600 TCP:127.0.0.1:${port} >/dev/null 2>&1 &`
 
   const hasProxy = Boolean(httpSocketPath && socksSocketPath)
   const extraBridges = (localPortBridges ?? []).filter(b => {
@@ -1923,63 +2001,92 @@ function buildSandboxCommand(
     return true
   })
 
-  const relayPairs: Array<{ port: number; socketPath: string }> = []
+  const relayEntries: Array<{
+    port: number
+    socketPath: string
+    direction: 'forward' | 'reverse'
+  }> = []
   if (hasProxy) {
-    relayPairs.push(
-      { port: 3128, socketPath: httpSocketPath! },
-      { port: 1080, socketPath: socksSocketPath! },
+    relayEntries.push(
+      { port: 3128, socketPath: httpSocketPath!, direction: 'forward' },
+      { port: 1080, socketPath: socksSocketPath!, direction: 'forward' },
     )
   }
   for (const b of extraBridges) {
-    relayPairs.push({ port: b.port, socketPath: b.socketPath })
+    relayEntries.push({
+      port: b.port,
+      socketPath: b.socketPath,
+      direction: b.direction,
+    })
   }
 
   const socatCommands: string[] = []
   if (extraBridges.length === 0 && hasProxy) {
     // Keep exact legacy shell layout when no localPortBridges are used.
     socatCommands.push(
-      relay(3128, httpSocketPath!),
+      forwardRelay(3128, httpSocketPath!),
       '_srt_http=$!',
-      relay(1080, socksSocketPath!),
+      forwardRelay(1080, socksSocketPath!),
       '_srt_socks=$!',
       "trap 'rc=$?; kill %1 %2 2>/dev/null; exit $rc' EXIT",
       ...RELAYS_LISTEN,
     )
   } else {
     const pidVars: string[] = []
-    relayPairs.forEach((pair, idx) => {
+    let tcpRelayCount = 0
+    const reverseSocketPaths: string[] = []
+    relayEntries.forEach((entry, idx) => {
       const varName = `_srt_r${idx}`
-      socatCommands.push(relay(pair.port, pair.socketPath), `${varName}=$!`)
+      if (entry.direction === 'reverse') {
+        socatCommands.push(
+          reverseRelay(entry.port, entry.socketPath),
+          `${varName}=$!`,
+        )
+        reverseSocketPaths.push(entry.socketPath)
+      } else {
+        socatCommands.push(
+          forwardRelay(entry.port, entry.socketPath),
+          `${varName}=$!`,
+        )
+        tcpRelayCount += 1
+      }
       pidVars.push(`"$${varName}"`)
     })
     const pidList = pidVars.join(' ')
-    const unsetVars = relayPairs.map((_, idx) => `_srt_r${idx}`).join(' ')
-    const totalRelays = relayPairs.length
-    const waitLines = [
+    const waitLines: string[] = [
       '_srt_since=',
-      `while [ -r /proc/net/sockstat ] && kill -0 ${pidList} 2>/dev/null; do`,
-      '  _srt_up=0',
-      '  for _srt_counts in /proc/net/sockstat /proc/net/sockstat6; do',
-      '    [ -r "$_srt_counts" ] || continue',
-      '    while read -r _srt_kind _srt_skip _srt_inuse _srt_skip; do',
-      '      case "$_srt_kind" in TCP: | TCP6:) _srt_up=$((_srt_up + _srt_inuse)); break ;; esac',
-      '    done < "$_srt_counts"',
-      '  done',
-      `  [ "$_srt_up" -lt ${totalRelays} ] || break`,
+      `while kill -0 ${pidList} 2>/dev/null; do`,
+      '  _srt_ready=1',
+    ]
+    if (tcpRelayCount > 0) {
+      waitLines.push(
+        '  if [ -r /proc/net/sockstat ]; then',
+        '    _srt_up=0',
+        '    for _srt_counts in /proc/net/sockstat /proc/net/sockstat6; do',
+        '      [ -r "$_srt_counts" ] || continue',
+        '      while read -r _srt_kind _srt_skip _srt_inuse _srt_skip; do',
+        '        case "$_srt_kind" in TCP: | TCP6:) _srt_up=$((_srt_up + _srt_inuse)); break ;; esac',
+        '      done < "$_srt_counts"',
+        '    done',
+        `    [ "$_srt_up" -lt ${tcpRelayCount} ] && _srt_ready=0`,
+        '  fi',
+      )
+    }
+    for (const sock of reverseSocketPaths) {
+      waitLines.push(`  [ -S ${quote([sock])} ] || _srt_ready=0`)
+    }
+    waitLines.push(
+      '  [ "$_srt_ready" -eq 1 ] && break',
       '  read -r _srt_now _srt_skip 2>/dev/null < /proc/uptime || break',
       '  _srt_now=1${_srt_now%.*}${_srt_now#*.}',
       '  [ "$((_srt_now - ${_srt_since:=$_srt_now}))" -lt 30 ] || break',
       'done',
-      `unset _srt_since _srt_now _srt_up _srt_counts _srt_kind _srt_skip _srt_inuse`,
-    ]
+      'unset _srt_since _srt_now _srt_ready _srt_up _srt_counts _srt_kind _srt_skip _srt_inuse',
+    )
     socatCommands.push(
       `trap 'rc=$?; kill ${pidList} 2>/dev/null; exit $rc' EXIT`,
       ...waitLines,
-      // Keep pid vars unset only after trap doesn't need them? Trap expands at EXIT,
-      // so leave pid vars defined until process exit (only unset loop temps above).
-      `: ${unsetVars ? '' : ''}`,
     )
-    socatCommands.pop()
   }
 
   // apply-seccomp runs after socat so socat can still create Unix sockets.
@@ -3929,15 +4036,24 @@ export async function wrapCommandWithSandboxLinux(
           )
         }
       }
-      // Bind any per-command localhost port bridge sockets into the sandbox.
+      // Bind any per-command localhost port bridge sockets/dirs into the sandbox.
       if (localPortBridges && localPortBridges.length > 0) {
         for (const bridge of localPortBridges) {
-          if (!fs.existsSync(bridge.socketPath)) {
-            throw new Error(
-              `Linux local-port bridge socket for port ${bridge.port} does not exist: ${bridge.socketPath}`,
-            )
+          if (bridge.direction === 'reverse') {
+            if (!bridge.socketDir || !fs.existsSync(bridge.socketDir)) {
+              throw new Error(
+                `Linux reverse local-port bridge dir for port ${bridge.port} does not exist: ${bridge.socketDir}`,
+              )
+            }
+            bwrapArgs.push('--bind', bridge.socketDir, bridge.socketDir)
+          } else {
+            if (!fs.existsSync(bridge.socketPath)) {
+              throw new Error(
+                `Linux local-port bridge socket for port ${bridge.port} does not exist: ${bridge.socketPath}`,
+              )
+            }
+            bwrapArgs.push('--bind', bridge.socketPath, bridge.socketPath)
           }
-          bwrapArgs.push('--bind', bridge.socketPath, bridge.socketPath)
         }
       }
       // If no sockets provided, network is completely blocked (--unshare-net without proxy)
