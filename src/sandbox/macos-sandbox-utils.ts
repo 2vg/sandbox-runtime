@@ -1287,13 +1287,16 @@ function generateSandboxProfile({
       profile.push('(allow network-inbound (local ip "*:*"))')
       profile.push('(allow network-outbound (remote ip "localhost:*"))')
     } else if (allowedLocalPorts && allowedLocalPorts.length > 0) {
-      // Allow outbound connections to specific localhost ports only (per-command
-      // port-scoped localhost access without opening the rest of loopback).
+      // Allow port-scoped localhost bind/inbound/outbound for specific ports only
+      // (lets a room both connect to approved host services like DBs AND run its
+      // own dev server on an approved port, without opening localhost:*).
       const uniquePorts = [...new Set(allowedLocalPorts)]
         .filter(p => Number.isInteger(p) && p >= 2 && p <= 65535)
         .sort((a, b) => a - b)
       for (const port of uniquePorts) {
         if (port === httpProxyPort || port === socksProxyPort) continue
+        profile.push(`(allow network-bind (local ip "localhost:${port}"))`)
+        profile.push(`(allow network-inbound (local ip "localhost:${port}"))`)
         profile.push(`(allow network-outbound (remote ip "localhost:${port}"))`)
       }
     }

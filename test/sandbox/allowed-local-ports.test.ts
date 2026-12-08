@@ -30,7 +30,7 @@ describe('allowedLocalPorts config schema', () => {
 })
 
 describe('macOS Seatbelt allowedLocalPorts', () => {
-  test('emits port-scoped network-outbound rules without opening localhost:*', () => {
+  test('emits port-scoped bind/inbound/outbound rules without opening localhost:*', () => {
     const wrapped = wrapCommandWithSandboxMacOS({
       command: 'echo hi',
       needsNetworkRestriction: true,
@@ -41,12 +41,17 @@ describe('macOS Seatbelt allowedLocalPorts', () => {
       writeConfig: undefined,
       binShell: process.execPath,
     })
-    expect(wrapped).toContain(
-      '(allow network-outbound (remote ip "localhost:3000"))',
-    )
-    expect(wrapped).toContain(
-      '(allow network-outbound (remote ip "localhost:5432"))',
-    )
+    for (const port of [3000, 5432]) {
+      expect(wrapped).toContain(
+        `(allow network-bind (local ip "localhost:${port}"))`,
+      )
+      expect(wrapped).toContain(
+        `(allow network-inbound (local ip "localhost:${port}"))`,
+      )
+      expect(wrapped).toContain(
+        `(allow network-outbound (remote ip "localhost:${port}"))`,
+      )
+    }
     expect(wrapped).not.toContain('localhost:*')
     expect(wrapped).toContain('-Djava.net.preferIPv4Stack=true')
   })
